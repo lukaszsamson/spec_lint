@@ -59,6 +59,12 @@ constraint other than `x :: type`) are skipped and counted. Erlang
 that; record types (`#name{}`, classic or OTP 29 native) are any term,
 since the BEAM does not say which kind they are.
 
+On Elixir 1.21, recursive types can retain their nested tuple, list and map
+fields. For example, a recursive tree of integers can expose an atom in a
+deep branch. Earlier compilers widen the recursive reference to `term()`.
+Recursion through function types, improper list tails and calls that change
+their type parameters also uses the conservative approximation.
+
 Inference is conservative, so an inferred type wider than the spec is
 normal and silent. Values that flow straight from arguments or callbacks
 are `dynamic()` to the compiler and cannot be checked; those omissions

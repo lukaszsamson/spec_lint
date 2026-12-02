@@ -42,6 +42,8 @@ defmodule SpecLint.Typespec do
   import SpecLint.Descr
 
   @depth 8
+  @recursive Code.ensure_loaded?(Module.Types.Descr) and
+               function_exported?(Module.Types.Descr, :recursive, 1)
 
   @typedoc "A translated type: the descr and whether it is exact."
   @type translated :: {term(), boolean()}
@@ -55,11 +57,9 @@ defmodule SpecLint.Typespec do
   """
   @spec spec(tuple(), module()) :: {:ok, [translated()], translated()} | {:error, term()}
   def spec(clause, module) do
-    env = %{module: module, stack: []}
-
     case debound(clause) do
       {:type, _, :fun, [{:type, _, :product, args}, return]} ->
-        {:ok, Enum.map(args, &translate(&1, env)), translate(return, env)}
+        {:ok, Enum.map(args, &named_type(&1, module)), named_type(return, module)}
 
       other ->
         {:error, {:spec, other}}
@@ -71,136 +71,134 @@ defmodule SpecLint.Typespec do
   @doc "Translates one type AST in the context of `module`."
   @spec type(tuple(), module()) :: {:ok, translated()} | {:error, term()}
   def type(ast, module) do
-    {:ok, translate(ast, %{module: module, stack: []})}
+    {:ok, named_type(ast, module)}
   catch
     {:unsupported, reason} -> {:error, reason}
   end
 
-  defp translate(type, env, depth \\ @depth)
+  defp translate({:translated, value}, _env), do: value
+  defp translate(:widened, _env), do: {term(), false}
+  defp translate({:recursive_ref, id}, env), do: env.ref.(id)
 
-  defp translate(_type, _env, 0), do: {term(), false}
-  defp translate({:ann_type, _, [_var, t]}, env, d), do: translate(t, env, d)
-  defp translate({:paren_type, _, [t]}, env, d), do: translate(t, env, d)
-  defp translate({:atom, _, a}, _env, _d), do: {atom([a]), true}
-  defp translate({:integer, _, _}, _env, _d), do: {integer(), false}
-  defp translate({:char, _, _}, _env, _d), do: {integer(), false}
-  defp translate({:op, _, _, _}, _env, _d), do: {integer(), false}
-  defp translate({:op, _, _, _, _}, _env, _d), do: {integer(), false}
-  defp translate({:var, _, :_}, _env, _d), do: {term(), true}
-  defp translate({:var, _, _}, _env, _d), do: {term(), false}
+  defp translate({:ann_type, _, [_var, t]}, env), do: translate(t, env)
+  defp translate({:paren_type, _, [t]}, env), do: translate(t, env)
+  defp translate({:atom, _, a}, _env), do: {atom([a]), true}
+  defp translate({:integer, _, _}, _env), do: {integer(), false}
+  defp translate({:char, _, _}, _env), do: {integer(), false}
+  defp translate({:op, _, _, _}, _env), do: {integer(), false}
+  defp translate({:op, _, _, _, _}, _env), do: {integer(), false}
+  defp translate({:var, _, :_}, _env), do: {term(), true}
+  defp translate({:var, _, _}, _env), do: {term(), false}
 
-  defp translate({:remote_type, _, [{:atom, _, mod}, {:atom, _, name}, args]}, env, d),
-    do: expand(mod, name, args, env, d)
+  defp translate({:type, _, name, args}, env), do: builtin(name, args, env)
+  defp translate(other, _env), do: throw({:unsupported, other})
 
-  defp translate({:user_type, _, name, args}, env, d), do: expand(env.module, name, args, env, d)
-  defp translate({:type, _, name, args}, env, d), do: builtin(name, args, env, d)
-  defp translate(other, _env, _d), do: throw({:unsupported, other})
-
-  defp builtin(:union, members, env, d) do
+  defp builtin(:union, members, env) do
     Enum.reduce(members, {none(), true}, fn member, {acc, exact} ->
-      {descr, member_exact} = translate(member, env, d)
-      {union(acc, descr), exact and member_exact}
+      {descr, member_exact} = translate(member, env)
+      combined = if is_map_key(env, :ref), do: equation_union(acc, descr), else: union(acc, descr)
+      {combined, exact and member_exact}
     end)
   end
 
-  defp builtin(name, [], _env, _d) when name in [:term, :any], do: {term(), true}
-  defp builtin(:dynamic, [], _env, _d), do: {dynamic(), true}
-  defp builtin(name, [], _env, _d) when name in [:none, :no_return], do: {none(), true}
-  defp builtin(name, [], _env, _d) when name in [:atom, :module, :node], do: {atom(), true}
-  defp builtin(:boolean, [], _env, _d), do: {boolean(), true}
-  defp builtin(:integer, [], _env, _d), do: {integer(), true}
+  defp builtin(name, [], _env) when name in [:term, :any], do: {term(), true}
+  defp builtin(:dynamic, [], _env), do: {dynamic(), true}
+  defp builtin(name, [], _env) when name in [:none, :no_return], do: {none(), true}
+  defp builtin(name, [], _env) when name in [:atom, :module, :node], do: {atom(), true}
+  defp builtin(:boolean, [], _env), do: {boolean(), true}
+  defp builtin(:integer, [], _env), do: {integer(), true}
 
-  defp builtin(name, _args, _env, _d)
+  defp builtin(name, _args, _env)
        when name in [:non_neg_integer, :pos_integer, :neg_integer, :range, :arity, :byte, :char],
        do: {integer(), false}
 
-  defp builtin(:float, [], _env, _d), do: {float(), true}
-  defp builtin(:number, [], _env, _d), do: {union(integer(), float()), true}
-  defp builtin(:binary, [], _env, _d), do: {binary(), true}
-  defp builtin(:bitstring, [], _env, _d), do: {bitstring(), true}
-  defp builtin(:binary, [{:integer, _, 0}, {:integer, _, 8}], _env, _d), do: {binary(), true}
-  defp builtin(:binary, [{:integer, _, 0}, {:integer, _, 1}], _env, _d), do: {bitstring(), true}
+  defp builtin(:float, [], _env), do: {float(), true}
+  defp builtin(:number, [], _env), do: {union(integer(), float()), true}
+  defp builtin(:binary, [], _env), do: {binary(), true}
+  defp builtin(:bitstring, [], _env), do: {bitstring(), true}
+  defp builtin(:binary, [{:integer, _, 0}, {:integer, _, 8}], _env), do: {binary(), true}
+  defp builtin(:binary, [{:integer, _, 0}, {:integer, _, 1}], _env), do: {bitstring(), true}
 
-  defp builtin(:binary, [{:integer, _, m}, {:integer, _, n}], _env, _d)
+  defp builtin(:binary, [{:integer, _, m}, {:integer, _, n}], _env)
        when rem(m, 8) == 0 and rem(n, 8) == 0,
        do: {binary(), false}
 
-  defp builtin(:binary, [_, _], _env, _d), do: {bitstring(), false}
-  defp builtin(:nonempty_binary, [], _env, _d), do: {binary(), false}
-  defp builtin(:nonempty_bitstring, [], _env, _d), do: {bitstring(), false}
-  defp builtin(:pid, [], _env, _d), do: {pid(), true}
-  defp builtin(:port, [], _env, _d), do: {port(), true}
-  defp builtin(:reference, [], _env, _d), do: {reference(), true}
-  defp builtin(:identifier, [], _env, _d), do: {union(pid(), union(port(), reference())), true}
-  defp builtin(nil, [], _env, _d), do: {empty_list(), true}
-  defp builtin(:list, [], _env, _d), do: {list(term()), true}
+  defp builtin(:binary, [_, _], _env), do: {bitstring(), false}
+  defp builtin(:nonempty_binary, [], _env), do: {binary(), false}
+  defp builtin(:nonempty_bitstring, [], _env), do: {bitstring(), false}
+  defp builtin(:pid, [], _env), do: {pid(), true}
+  defp builtin(:port, [], _env), do: {port(), true}
+  defp builtin(:reference, [], _env), do: {reference(), true}
+  defp builtin(:identifier, [], _env), do: {union(pid(), union(port(), reference())), true}
+  defp builtin(nil, [], _env), do: {empty_list(), true}
+  defp builtin(:list, [], _env), do: {list(term()), true}
 
-  defp builtin(:list, [elem], env, d) do
-    {descr, exact} = translate(elem, env, d)
+  defp builtin(:list, [elem], env) do
+    {descr, exact} = translate(elem, env)
     {list(descr), exact}
   end
 
-  defp builtin(:nonempty_list, [], _env, _d), do: {non_empty_list(term()), true}
+  defp builtin(:nonempty_list, [], _env), do: {non_empty_list(term()), true}
 
-  defp builtin(:nonempty_list, [elem], env, d) do
-    {descr, exact} = translate(elem, env, d)
+  defp builtin(:nonempty_list, [elem], env) do
+    {descr, exact} = translate(elem, env)
     {non_empty_list(descr), exact}
   end
 
-  defp builtin(:maybe_improper_list, [], _env, _d),
+  defp builtin(:maybe_improper_list, [], _env),
     do: {union(empty_list(), non_empty_list(term(), term())), true}
 
-  defp builtin(:maybe_improper_list, [elem, tail], env, d) do
-    {e, e_exact} = translate(elem, env, d)
-    {t, t_exact} = translate(tail, env, d)
+  defp builtin(:maybe_improper_list, [elem, tail], env) do
+    {e, e_exact} = translate(elem, env)
+    {t, t_exact} = translate(tail, env)
     {union(empty_list(), non_empty_list(e, union(t, empty_list()))), e_exact and t_exact}
   end
 
-  defp builtin(:nonempty_maybe_improper_list, [], _env, _d),
+  defp builtin(:nonempty_maybe_improper_list, [], _env),
     do: {non_empty_list(term(), term()), true}
 
-  defp builtin(:nonempty_maybe_improper_list, [elem, tail], env, d) do
-    {e, e_exact} = translate(elem, env, d)
-    {t, t_exact} = translate(tail, env, d)
+  defp builtin(:nonempty_maybe_improper_list, [elem, tail], env) do
+    {e, e_exact} = translate(elem, env)
+    {t, t_exact} = translate(tail, env)
     {non_empty_list(e, union(t, empty_list())), e_exact and t_exact}
   end
 
-  defp builtin(:nonempty_improper_list, [elem, tail], env, d) do
-    {e, e_exact} = translate(elem, env, d)
-    {t, t_exact} = translate(tail, env, d)
+  defp builtin(:nonempty_improper_list, [elem, tail], env) do
+    {e, e_exact} = translate(elem, env)
+    {t, t_exact} = translate(tail, env)
     {non_empty_list(e, t), e_exact and t_exact}
   end
 
-  defp builtin(name, [], _env, _d) when name in [:string, :charlist],
+  defp builtin(name, [], _env) when name in [:string, :charlist],
     do: {list(integer()), false}
 
-  defp builtin(name, [], _env, _d) when name in [:nonempty_string, :nonempty_charlist],
+  defp builtin(name, [], _env) when name in [:nonempty_string, :nonempty_charlist],
     do: {non_empty_list(integer()), false}
 
-  # iolist() is recursive: elements widen to term(), the tail stays exact.
-  defp builtin(:iolist, [], _env, _d), do: {iolist(), false}
-  defp builtin(:iodata, [], _env, _d), do: {union(binary(), iolist()), false}
-  defp builtin(:tuple, :any, _env, _d), do: {tuple(), true}
+  # The integer element still over-approximates byte().
+  defp builtin(:iolist, [], _env), do: {iolist(), false}
+  defp builtin(:iodata, [], _env), do: {union(binary(), iolist()), false}
+  defp builtin(:tuple, :any, _env), do: {tuple(), true}
 
-  defp builtin(:tuple, elems, env, d) when is_list(elems) do
-    {descrs, exact} = translate_all(elems, env, d)
+  defp builtin(:tuple, elems, env) when is_list(elems) do
+    {descrs, exact} = translate_all(elems, env)
     {tuple(descrs), exact}
   end
 
-  defp builtin(:mfa, [], _env, _d), do: {tuple([atom(), atom(), integer()]), false}
-  defp builtin(:timeout, [], _env, _d), do: {union(integer(), atom([:infinity])), false}
-  defp builtin(:map, :any, _env, _d), do: {open_map(), true}
-  defp builtin(:map, [], _env, _d), do: {empty_map(), true}
-  defp builtin(:map, assocs, env, d) when is_list(assocs), do: map(assocs, env, d)
-  defp builtin(name, [], _env, _d) when name in [:fun, :function], do: {fun(), true}
-  defp builtin(:fun, [{:type, _, :any}, _return], _env, _d), do: {fun(), false}
+  defp builtin(:mfa, [], _env), do: {tuple([atom(), atom(), integer()]), false}
+  defp builtin(:timeout, [], _env), do: {union(integer(), atom([:infinity])), false}
+  defp builtin(:map, :any, _env), do: {open_map(), true}
+  defp builtin(:map, [], _env), do: {empty_map(), true}
+  defp builtin(:map, assocs, env) when is_list(assocs), do: map(assocs, env)
+  defp builtin(name, [], _env) when name in [:fun, :function], do: {fun(), true}
+  defp builtin(:fun, [{:type, _, :any}, _return], _env), do: {fun(), false}
 
   # Function types are contravariant in their arguments: widening an
   # argument narrows the function type, so an inexact argument can only be
   # over-approximated by the top function of that arity.
-  defp builtin(:fun, [{:type, _, :product, args}, return], env, d) do
-    {arg_descrs, args_exact} = translate_all(args, env, d)
-    {ret, ret_exact} = translate(return, env, d)
+  defp builtin(:fun, [{:type, _, :product, args}, return], env) do
+    {arg_descrs, args_exact} = translate_all(args, env)
+    {ret, ret_exact} = translate(return, env)
 
     if args_exact,
       do: fun_type(arg_descrs, ret, ret_exact),
@@ -210,34 +208,52 @@ defmodule SpecLint.Typespec do
   # A record type is `#name{}` whether the record is a classic tuple-based
   # one or an OTP 29 native record (a distinct term type the lattice does
   # not have); the BEAM does not say which, so it is any term, inexact.
-  defp builtin(:record, _name_and_fields, _env, _d), do: {term(), false}
+  defp builtin(:record, _name_and_fields, _env), do: {term(), false}
 
-  defp builtin(name, args, _env, _d), do: throw({:unsupported, {name, length(args)}})
+  defp builtin(name, args, _env), do: throw({:unsupported, {name, length(args)}})
 
-  defp translate_all(types, env, d) do
+  defp translate_all(types, env) do
     Enum.map_reduce(types, true, fn type, exact ->
-      {descr, type_exact} = translate(type, env, d)
+      {descr, type_exact} = translate(type, env)
       {descr, exact and type_exact}
     end)
   end
 
-  defp iolist, do: union(empty_list(), non_empty_list(term(), union(binary(), empty_list())))
+  if @recursive do
+    defp iolist do
+      # Keep the recursive node in a list field. Its equation unfolds to
+      # the element union, including another list of those same elements.
+      tail = union(binary(), empty_list())
+
+      %{element: element} =
+        Module.Types.Descr.recursive(%{
+          element: fn recur ->
+            lists = non_empty_list(recur.(:element), tail)
+            union(union(integer(), tail), lists)
+          end
+        })
+
+      union(empty_list(), non_empty_list(element, tail))
+    end
+  else
+    defp iolist, do: union(empty_list(), non_empty_list(term(), union(binary(), empty_list())))
+  end
 
   # Literal map types are closed. A non-literal key opens the map; every
   # literal field of an open map is made optional too, since the open
   # part may already cover it (Dialyzer's reading), and a required field
   # would under-approximate.
-  defp map(assocs, env, d) do
+  defp map(assocs, env) do
     {fields, open?, exact} =
       Enum.reduce(assocs, {[], false, true}, fn
         {:type, _, kind, [{:atom, _, key}, value]}, {fields, open?, exact}
         when kind in [:map_field_exact, :map_field_assoc] ->
-          {descr, value_exact} = translate(value, env, d)
+          {descr, value_exact} = translate(value, env)
           {[{key, descr, kind == :map_field_assoc} | fields], open?, exact and value_exact}
 
         {:type, _, kind, [_key, value]}, {fields, _open?, _exact}
         when kind in [:map_field_exact, :map_field_assoc] ->
-          {_descr, _value_exact} = translate(value, env, d)
+          {_descr, _value_exact} = translate(value, env)
           {fields, true, false}
 
         other, _acc ->
@@ -254,32 +270,124 @@ defmodule SpecLint.Typespec do
     end
   end
 
-  defp expand(mod, name, args, env, d) do
-    key = {mod, name, length(args)}
+  # Inline aliases first, retaining a reference only where a data constructor
+  # can hold a folded node. Each equation then closes over an immutable AST:
+  # unfolding a node never reads a BEAM or expands an alias again.
+  defp named_type(ast, module) do
+    {body, equations} = prepare(ast, %{module: module, stack: [], field?: false}, @depth, %{})
+    translate(body, recursive_env(equations))
+  end
 
-    if key in env.stack do
-      {term(), false}
+  if @recursive do
+    defp recursive_env(equations) when map_size(equations) > 0 do
+      # Exactness is conservative across mutually recursive equations. A
+      # widened leaf must also widen any function type taking that cycle.
+      probe = %{ref: fn _ -> {term(), true} end}
+      exact? = Enum.all?(equations, fn {_, body} -> elem(translate(body, probe), 1) end)
+
+      generators =
+        Map.new(equations, fn {id, body} ->
+          {id,
+           fn recur ->
+             elem(translate(body, %{ref: fn key -> {recur.(key), exact?} end}), 0)
+           end}
+        end)
+
+      nodes = Module.Types.Descr.recursive(generators)
+      %{ref: fn id -> {Map.fetch!(nodes, id), exact?} end}
+    end
+
+    defp recursive_env(_equations), do: %{}
+
+    defp equation_union(left, right), do: Module.Types.Descr.bare_union(left, right)
+  else
+    defp recursive_env(_equations), do: %{}
+    defp equation_union(left, right), do: union(left, right)
+  end
+
+  defp prepare(_ast, _env, 0, eqs), do: {:widened, eqs}
+
+  defp prepare({:user_type, _, name, args}, env, d, eqs),
+    do: prepare_named(env.module, name, args, env, d, eqs)
+
+  defp prepare({:remote_type, _, [{:atom, _, mod}, {:atom, _, name}, args]}, env, d, eqs),
+    do: prepare_named(mod, name, args, env, d, eqs)
+
+  defp prepare({:type, _, kind, []} = ast, _env, _d, eqs) when kind in [:iolist, :iodata],
+    do: {{:translated, translate(ast, %{})}, eqs}
+
+  # A union directly inside a field needs its own node. Computing (T | atom())
+  # while building T would force T before its enclosing constructor exists.
+  defp prepare({:type, line, :union, members}, %{field?: true} = env, d, eqs) do
+    {members, eqs} = Enum.map_reduce(members, eqs, &prepare(&1, env, d, &2))
+    body = {:type, line, :union, members}
+
+    if map_size(eqs) > 0 and contains_ref?(body) do
+      id = make_ref()
+      {{:recursive_ref, id}, Map.put(eqs, id, body)}
     else
-      case fetch_type(mod, name, length(args)) do
-        {:ok, params, body} -> expand_body(params, body, args, key, env, d)
-        # A type that cannot be read (an Erlang module without debug info,
-        # a missing module) is any term: sound, but inexact.
-        :error -> {term(), false}
-      end
+      {body, eqs}
     end
   end
 
-  # Argument ASTs are written in the caller's module: qualify bare user
-  # types before switching the context to the callee.
-  defp expand_body(params, body, args, {mod, _, _} = key, env, d) do
+  defp prepare({:type, line, kind, [key, value]}, env, d, eqs)
+       when kind in [:map_field_assoc, :map_field_exact] do
+    {value, eqs} = prepare(value, %{env | field?: true}, d, eqs)
+    {{:type, line, kind, [key, value]}, eqs}
+  end
+
+  defp prepare({:type, line, kind, args}, env, d, eqs) when is_list(args) do
+    # Only these positions store a child descriptor without inspecting it.
+    # In particular, keep the old widening through function arrows and
+    # improper list tails, whose variance/normalization needs separate care.
+    field? = kind in [:tuple, :list, :nonempty_list]
+    safe? = field? or kind in [:map, :union]
+    stack = if safe?, do: env.stack, else: Enum.map(env.stack, fn {k, a, _} -> {k, a, nil} end)
+    env = %{env | field?: field?, stack: stack}
+    {args, eqs} = Enum.map_reduce(args, eqs, &prepare(&1, env, d, &2))
+    {{:type, line, kind, args}, eqs}
+  end
+
+  defp prepare({:ann_type, _, [_, t]}, env, d, eqs), do: prepare(t, env, d, eqs)
+  defp prepare({:paren_type, _, [t]}, env, d, eqs), do: prepare(t, env, d, eqs)
+  defp prepare(ast, _env, _d, eqs), do: {ast, eqs}
+
+  defp contains_ref?({:recursive_ref, _}), do: true
+
+  defp contains_ref?({:type, _, _, args}) when is_list(args),
+    do: Enum.any?(args, &contains_ref?/1)
+
+  defp contains_ref?(_ast), do: false
+
+  defp prepare_named(mod, name, args, env, d, eqs) do
+    key = {mod, name, length(args)}
     args = Enum.map(args, &qualify(&1, env.module))
 
-    subst =
-      params
-      |> Enum.zip(args)
-      |> Map.new(fn {{:var, _, param}, arg} -> {param, arg} end)
+    case List.keyfind(env.stack, key, 0) do
+      {_, ^args, id} when @recursive and env.field? and not is_nil(id) ->
+        {{:recursive_ref, id}, Map.put_new(eqs, id, nil)}
 
-    translate(substitute(body, subst), %{module: mod, stack: [key | env.stack]}, d - 1)
+      nil ->
+        prepare_definition(key, args, env, d, eqs)
+
+      _ ->
+        {:widened, eqs}
+    end
+  end
+
+  defp prepare_definition({mod, name, arity} = key, args, env, d, eqs) do
+    case fetch_type(mod, name, arity) do
+      {:ok, params, body} ->
+        id = make_ref()
+        subst = Map.new(Enum.zip(params, args), fn {{:var, _, var}, arg} -> {var, arg} end)
+        env = %{module: mod, stack: [{key, args, id} | env.stack], field?: false}
+        {body, eqs} = prepare(substitute(body, subst), env, d - 1, eqs)
+        eqs = if Map.has_key?(eqs, id), do: Map.put(eqs, id, body), else: eqs
+        {body, eqs}
+
+      :error ->
+        {:widened, eqs}
+    end
   end
 
   # Type definitions are read from the module's BEAM once per process.

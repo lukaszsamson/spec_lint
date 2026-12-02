@@ -231,6 +231,43 @@ defmodule SpecLintTest do
                descr |> map_fetch_key(:__struct__) |> elem(1) |> atom_fetch()
     end
 
+    test "recursive aliases preserve nested fields and parameter types on supported compilers" do
+      recursive? = function_exported?(Module.Types.Descr, :recursive, 1)
+      {forest, exact?} = translate("SpecLint.Fixtures.Recursive.forest()")
+      assert exact? == recursive?
+      valid = list(closed_map(children: field(Module.Types.Descr.empty_list(), false)))
+      invalid = list(closed_map(children: field(atom([:broken]), false)))
+      assert subtype?(valid, forest)
+      assert subtype?(invalid, forest) == not recursive?
+
+      result = SpecLint.run([Mix.Project.compile_path()], modules: [Fixtures.Recursive])
+      assert result.specs == 2
+      assert result.skipped == []
+
+      if recursive? do
+        assert [%{function: :bad, check: :return_conflict}] = result.findings
+      else
+        assert result.findings == []
+      end
+    end
+
+    test "recursive list elements and iodata exclude invalid nested leaves on 1.21" do
+      recursive? = function_exported?(Module.Types.Descr, :recursive, 1)
+      {nested, exact?} = translate("SpecLint.Fixtures.Recursive.nested()")
+      assert exact? == recursive?
+      assert subtype?(list(list(integer())), nested)
+      assert subtype?(list(list(atom())), nested) == not recursive?
+
+      {iodata, false} = translate("iodata()")
+      assert subtype?(list(list(binary())), iodata)
+      assert subtype?(list(list(atom())), iodata) == not recursive?
+    end
+
+    test "a recursive call with changing parameters keeps its widened approximation" do
+      assert {descr, false} = translate("SpecLint.Fixtures.Recursive.growing(integer())")
+      assert subtype?(tuple([atom([:next]), list(integer())]), descr)
+    end
+
     test "record types are any term, inexact (native records are not tuples)" do
       for args <- [[{:atom, 0, :vec}], [{:tuple, 0, [{:atom, 0, :mod}, {:atom, 0, :vec}]}]] do
         spec = {:type, 0, :fun, [{:type, 0, :product, []}, {:type, 0, :record, args}]}

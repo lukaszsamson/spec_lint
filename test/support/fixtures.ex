@@ -108,3 +108,19 @@ defmodule SpecLint.Fixtures do
   @spec multi_clause_list(pos_integer()) :: [:x, ...]
   def multi_clause_list(n) when is_integer(n), do: List.duplicate(:x, n)
 end
+
+defmodule SpecLint.Fixtures.Recursive do
+  @moduledoc false
+
+  @type tree(a) :: :leaf | {:branch, a, tree(a), tree(a)}
+  @type nested :: [integer() | nested()]
+  @type growing(a) :: a | {:next, growing([a])}
+  @type forest :: [entry()]
+  @type entry :: %{children: forest()}
+
+  @spec bad() :: tree(integer())
+  def bad, do: {:branch, 1, :leaf, {:branch, :bad, :leaf, :leaf}}
+
+  @spec good() :: tree(integer())
+  def good, do: {:branch, 1, :leaf, {:branch, 2, :leaf, :leaf}}
+end
